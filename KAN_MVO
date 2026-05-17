@@ -1,0 +1,402 @@
+import warnings
+warnings.filterwarnings('ignore')
+
+!pip install git+https://github.com/Blealtan/efficient-kan
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
+from sklearn.preprocessing import StandardScaler
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import r2_score
+from sklearn.cluster import KMeans
+from sklearn.metrics import silhouette_score
+from scipy.optimize import minimize
+from scipy import stats
+import matplotlib.pyplot as plt
+import seaborn as sns
+import yfinance as yf
+from efficient_kan import KAN
+
+torch.manual_seed(42)
+np.random.seed(42)
+
+# Модуль 1
+tickers = ['AAPL', 'MSFT', 'GOOGL', 'AMZN', 'META',
+           'JPM', 'GS', 'JNJ', 'XOM', 'PG']
+market = '^GSPC'
+start = '2018-01-01'
+end = '2024-12-31'
+train_end = '2022-12-31'
+val_end = '2023-12-31'
+
+raw = yf.download(tickers + [market], start=start, end=end)['Close']
+raw.columns.name = None
+raw = raw.ffill().dropna()
+
+all_returns = np.log(raw / raw.shift(1)).dropna()
+market_returns = all_returns[[market]].rename(columns={market: 'SP500'})
+asset_returns = all_returns[tickers]
+
+def compute_rsi(series, period=14):
+    delta = series.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.ewm(alpha=1/period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1/period, adjust=False).mean()
+    rs = avg_gain / avg_loss
+    return 100 - (100 / (1 + rs))
+
+features = {}
+for t in tickers:
+    ret = asset_returns[t]
+    df = pd.DataFrame({
+        'return': ret,
+        'ma5': ret.rolling(5).mean(),
+        'ma20': ret.rolling(20).mean(),
+        'vol20': ret.rolling(20).std(),
+        'rsi': compute_rsi(raw[t]),
+        'market_ret': market_returns['SP500']
+    }).dropna()
+    features[t] = df
+
+asset_returns.to_csv('asset_returns.csv')
+market_returns.to_csv('market_returns.csv')
+for t in tickers:
+    features[t].to_csv(f'features_{t}.csv')
+
+# Модуль 2
+def make_sequences(df_scaled, df_orig, lag):
+    X, y_scaled, y_orig = [], [], []
+    tgt = list(df_scaled.columns).index('return')
+    for i in range(lag, len(df_scaled)):
+        X.append(df_scaled.values[i-lag:i].flatten())
+        y_scaled.append(df_scaled.values[i, tgt])
+        y_orig.append(df_orig.values[i, tgt])
+    return (np.array(X, dtype=np.float32),
+            np.array(y_scaled, dtype=np.float32),
+            np.array(y_orig, dtype=np.float32))
+
+class MLP(nn.Module):
+    def __init__(self, input_dim):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(input_dim, 64), nn.ReLU(), nn.Dropout(0.1),
+            nn.Linear(64, 32), nn.ReLU(), nn.Dropout(0.1),
+            nn.Linear(32, 1)
+        )
+    def forward(self, x):
+        return self.net(x).squeeze(-1)
+
+def train_model(model, x_train, y_train, x_val, y_val):
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    loss_fn = nn.MSELoss()
+    x_tr = torch.tensor(x_train)
+    y_tr = torch.tensor(y_train)
+    x_vl = torch.tensor(x_val)
+    y_vl = torch.tensor(y_val)
+    loader = DataLoader(TensorDataset(x_tr, y_tr), batch_size=64, shuffle=True)
+    best_loss = np.inf
+    best_state = None
+    no_improve = 0
+    for epoch in range(epochs):
+        model.train()
+        for xb, yb in loader:
+            optimizer.zero_grad()
+            out = model(xb)
+            if out.dim() > 1:
+                out = out.squeeze(-1)
+            loss = loss_fn(out, yb)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+        model.eval()
+        with torch.no_grad():
+            out_val = model(x_vl)
+            if out_val.dim() > 1:
+                out_val = out_val.squeeze(-1)
+            val_loss = loss_fn(out_val, y_vl).item()
+        if val_loss < best_loss:
+            best_loss = val_loss
+            best_state = {k: v.clone() for k, v in model.state_dict().items()}
+            no_improve = 0
+        else:
+            no_improve += 1
+        if no_improve >= patience:
+            break
+    model.load_state_dict(best_state)
+    return model
+
+def inverse_transform(y_scaled, scaler, n_features, target_idx):
+    dummy = np.zeros((len(y_scaled), n_features), dtype=np.float32)
+    dummy[:, target_idx] = y_scaled
+    return scaler.inverse_transform(dummy)[:, target_idx]
+
+def compute_metrics(y_true, y_pred):
+    rmse = np.sqrt(np.mean((y_true - y_pred) ** 2))
+    r2 = r2_score(y_true, y_pred)
+    return rmse, r2
+
+predictions = {}
+
+for t in tickers:
+    df = pd.read_csv(f'features_{t}.csv', index_col='Date', parse_dates=True)
+
+    df_train = df[df.index <= train_end]
+    df_val = df[(df.index > train_end) & (df.index <= val_end)]
+    df_test = df[df.index > val_end]
+
+    scaler = StandardScaler()
+    sc_train = pd.DataFrame(scaler.fit_transform(df_train), columns=df.columns)
+    sc_val = pd.DataFrame(scaler.transform(df_val), columns=df.columns)
+    sc_test = pd.DataFrame(scaler.transform(df_test), columns=df.columns)
+
+    x_tr, y_tr_sc, y_tr = make_sequences(sc_train, df_train, lag)
+    x_vl, y_vl_sc, y_vl = make_sequences(sc_val, df_val, lag)
+    x_te, y_te_sc, y_te = make_sequences(sc_test, df_test, lag)
+
+    n_features = len(df.columns)
+    target_idx = list(df.columns).index('return')
+    input_dim = x_tr.shape[1]
+
+    lr_model = LinearRegression()
+    lr_model.fit(x_tr, y_tr_sc)
+    pred_lr = inverse_transform(
+        lr_model.predict(x_te).astype(np.float32),
+        scaler, n_features, target_idx)
+
+    mlp_model = train_model(MLP(input_dim), x_tr, y_tr_sc, x_vl, y_vl_sc)
+    mlp_model.eval()
+    with torch.no_grad():
+        pred_mlp_sc = mlp_model(torch.tensor(x_te)).numpy()
+    pred_mlp = inverse_transform(pred_mlp_sc, scaler, n_features, target_idx)
+
+    kan_model = train_model(
+        KAN(layers_hidden=[input_dim, 16, 1], grid_size=5, spline_order=3),
+        x_tr, y_tr_sc, x_vl, y_vl_sc)
+    kan_model.eval()
+    with torch.no_grad():
+        out = kan_model(torch.tensor(x_te))
+        pred_kan_sc = (out.squeeze(-1) if out.dim() > 1 else out).numpy()
+    pred_kan = inverse_transform(pred_kan_sc, scaler, n_features, target_idx)
+
+    rmse_lr, r2_lr = compute_metrics(y_te, pred_lr)
+    rmse_mlp, r2_mlp = compute_metrics(y_te, pred_mlp)
+    rmse_kan, r2_kan = compute_metrics(y_te, pred_kan)
+
+    predictions[t] = {
+        'y_true': y_te,
+        'pred_lr': pred_lr,
+        'pred_mlp': pred_mlp,
+        'pred_kan': pred_kan,
+        'rmse_lr': rmse_lr, 'r2_lr': r2_lr,
+        'rmse_mlp': rmse_mlp, 'r2_mlp': r2_mlp,
+        'rmse_kan': rmse_kan, 'r2_kan': r2_kan,
+    }
+
+    pd.DataFrame({
+        'y_true': y_te,
+        'pred_lr': pred_lr,
+        'pred_mlp': pred_mlp,
+        'pred_kan': pred_kan,
+    }).to_csv(f'preds_{t}.csv', index=False)
+
+# Модуль 3
+tickers = ['AAPL', 'MSFT', 'GOOGL', 'AMZN', 'META',
+           'JPM', 'GS', 'JNJ', 'XOM', 'PG']
+train_end = '2022-12-31'
+state_vals = [11, 10, 1, 0]
+
+asset_returns = pd.read_csv('asset_returns.csv',
+                            index_col='Date', parse_dates=True)
+market_returns = pd.read_csv('market_returns.csv',
+                             index_col='Date', parse_dates=True)
+
+def encode_state(market_ret, asset_ret):
+    m = (market_ret > 0).astype(int)
+    a = (asset_ret > 0).astype(int)
+    return m * 10 + a
+
+states = {}
+for t in tickers:
+    idx = asset_returns.index.intersection(market_returns.index)
+    s = encode_state(market_returns.loc[idx, 'SP500'],
+                     asset_returns.loc[idx, t])
+    states[t] = pd.Series(s.values, index=idx, name=t)
+
+states_df = pd.DataFrame(states)
+train_states = states_df[states_df.index <= train_end]
+
+def transition_matrix(series):
+    counts = pd.DataFrame(0, index=state_vals, columns=state_vals)
+    for i in range(len(series) - 1):
+        counts.loc[series.iloc[i], series.iloc[i+1]] += 1
+    return counts.div(counts.sum(axis=1), axis=0).fillna(0)
+
+trans_matrices = {t: transition_matrix(train_states[t]) for t in tickers}
+
+trans_vectors = {}
+for t in tickers:
+    mat = trans_matrices[t].reindex(index=state_vals, columns=state_vals).values
+    trans_vectors[t] = mat.flatten()
+
+X = np.array([trans_vectors[t] for t in tickers])
+
+sil_scores = {}
+for k in range(2, 6):
+    km = KMeans(n_clusters=k, random_state=42, n_init=10)
+    lbl = km.fit_predict(X)
+    sil_scores[k] = silhouette_score(X, lbl)
+
+best_k = max(sil_scores, key=sil_scores.get)
+km_final = KMeans(n_clusters=best_k, random_state=42, n_init=10)
+labels = km_final.fit_predict(X)
+clusters = {t: int(labels[i]) for i, t in enumerate(tickers)}
+
+pd.Series(clusters).to_csv('clusters.csv', header=['cluster'])
+
+# Модуль 4
+tickers = ['AAPL', 'MSFT', 'GOOGL', 'AMZN', 'META',
+           'JPM', 'GS', 'JNJ', 'XOM', 'PG']
+test_start = '2024-01-01'
+test_end = '2024-12-31'
+train_end = '2022-12-31'
+rf = 0.0
+rebal_freq = 5
+shrink = 0.3
+max_weight = 0.25
+n_assets = len(tickers)
+
+asset_returns = pd.read_csv('asset_returns.csv',
+                            index_col='Date', parse_dates=True)
+clusters = pd.read_csv('clusters.csv', index_col=0)['cluster'].to_dict()
+clusters = {k: int(v) for k, v in clusters.items()}
+preds = {t: pd.read_csv(f'preds_{t}.csv') for t in tickers}
+
+test_returns = asset_returns[
+    (asset_returns.index >= test_start) &
+    (asset_returns.index <= test_end)][tickers]
+test_dates = test_returns.index
+
+def sharpe_ratio(returns):
+    ex = returns - rf
+    return ex.mean() / ex.std() * np.sqrt(252) if ex.std() > 0 else 0
+
+def sortino_ratio(returns):
+    ex = returns - rf
+    down = ex[ex < 0].std()
+    return ex.mean() / down * np.sqrt(252) if down > 0 else 0
+
+def max_drawdown(cum_ret):
+    return ((cum_ret - cum_ret.cummax()) / cum_ret.cummax()).min()
+
+def portfolio_metrics(weight_history, returns_df):
+    port_ret = []
+    dates = []
+    for date, w in weight_history.items():
+        if date in returns_df.index:
+            port_ret.append(np.dot(w, returns_df.loc[date].values))
+            dates.append(date)
+    port_ret = pd.Series(port_ret, index=dates)
+    cum = (1 + port_ret).cumprod()
+    return {
+        'returns': port_ret,
+        'cumulative': cum,
+        'sharpe': sharpe_ratio(port_ret),
+        'sortino': sortino_ratio(port_ret),
+        'mdd': max_drawdown(cum),
+        'cum_return': cum.iloc[-1] - 1,
+        'ann_return': port_ret.mean() * 252,
+        'ann_vol': port_ret.std() * np.sqrt(252),
+    }
+
+train_returns = asset_returns[asset_returns.index <= train_end][tickers]
+cov_hist = train_returns.cov().values
+
+def adjusted_cov(cov, cluster_map, asset_list, delta):
+    cov_adj = cov.copy()
+    for i, ti in enumerate(asset_list):
+        for j, tj in enumerate(asset_list):
+            if i != j and cluster_map[ti] != cluster_map[tj]:
+                cov_adj[i, j] *= (1 - delta)
+    return cov_adj
+
+cov_adjusted = adjusted_cov(cov_hist, clusters, tickers, shrink)
+
+def optimize_sharpe(mu, cov):
+    n = len(mu)
+    def neg_sharpe(w):
+        ret = np.dot(w, mu)
+        vol = np.sqrt(np.dot(w, np.dot(cov, w)))
+        return -(ret - rf) / vol if vol > 1e-8 else 0
+    constraints = [{'type': 'eq', 'fun': lambda w: np.sum(w) - 1}]
+    bounds = [(0, max_weight)] * n
+    result = minimize(neg_sharpe, np.ones(n) / n,
+                      method='SLSQP', bounds=bounds,
+                      constraints=constraints,
+                      options={'maxiter': 1000, 'ftol': 1e-9})
+    return result.x if result.success else np.ones(n) / n
+
+n_preds = len(preds[tickers[0]]['pred_kan'])
+dates_test = test_returns.index[:n_preds]
+
+kan_weights = {}
+mlp_weights = {}
+w_kan = np.ones(n_assets) / n_assets
+w_mlp = np.ones(n_assets) / n_assets
+
+for i, date in enumerate(dates_test):
+    if i % rebal_freq == 0:
+        mu_kan = np.array([preds[t]['pred_kan'].iloc[i] for t in tickers])
+        mu_mlp = np.array([preds[t]['pred_mlp'].iloc[i] for t in tickers])
+        w_kan = optimize_sharpe(mu_kan, cov_adjusted)
+        w_mlp = optimize_sharpe(mu_mlp, cov_adjusted)
+    kan_weights[date] = w_kan
+    mlp_weights[date] = w_mlp
+
+w_equal = np.ones(n_assets) / n_assets
+mu_hist = train_returns.mean().values
+w_mvo = optimize_sharpe(mu_hist, cov_hist)
+
+equal_weights = {d: w_equal for d in dates_test}
+mvo_weights = {d: w_mvo for d in dates_test}
+
+kan_res = portfolio_metrics(kan_weights, test_returns)
+mlp_res = portfolio_metrics(mlp_weights, test_returns)
+equal_res = portfolio_metrics(equal_weights, test_returns)
+mvo_res = portfolio_metrics(mvo_weights, test_returns)
+
+market_ret_full = pd.read_csv('market_returns.csv',
+                              index_col='Date', parse_dates=True)
+sp500 = market_ret_full[
+    (market_ret_full.index >= test_start) &
+    (market_ret_full.index <= test_end)]['SP500']
+sp500_cum = (1 + sp500).cumprod()
+sp500_res = {
+    'returns': sp500,
+    'cumulative': sp500_cum,
+    'sharpe': sharpe_ratio(sp500),
+    'sortino': sortino_ratio(sp500),
+    'mdd': max_drawdown(sp500_cum),
+    'cum_return': sp500_cum.iloc[-1] - 1,
+    'ann_return': sp500.mean() * 252,
+    'ann_vol': sp500.std() * np.sqrt(252),
+}
+
+strategies = {
+    'KAN + MVO': kan_res,
+    'MLP + MVO': mlp_res,
+    'Equal Weight': equal_res,
+    'MVO': mvo_res,
+    'S&P 500 B&H': sp500_res,
+}
+
+print(f"{'Стратегия':<16} {'Шарп':>7} {'Сортино':>9} "
+      f"{'МДД':>8} {'Год.дох%':>10} {'Год.вол%':>10} {'Накоп.%':>9}")
+print("-" * 72)
+for name, res in strategies.items():
+    print(f"{name:<16} {res['sharpe']:>7.3f} {res['sortino']:>9.3f} "
+          f"{res['mdd']*100:>7.2f}% {res['ann_return']*100:>9.2f}% "
+          f"{res['ann_vol']*100:>9.2f}% {res['cum_return']*100:>8.2f}%")
